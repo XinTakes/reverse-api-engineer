@@ -13,15 +13,16 @@ from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
-from reverse_api.antigravity_engineer import (
+from reverse_api.engines.antigravity.agent import AntigravityAutoEngineer
+from reverse_api.engines.antigravity.engineer import (
+    COMPACTION_TOKENS,
     DEFAULT_ANTIGRAVITY_MODEL,
     INSTALL_HELP,
-    AntigravityAutoEngineer,
     AntigravityEngineer,
     antigravity_check,
 )
-from reverse_api.pricing import calculate_cost
-from reverse_api.sdks import SDKS
+from reverse_api.engines.pricing import calculate_cost
+from reverse_api.engines.registry import SDKS
 
 CONVERSATION = "conv-antigravity-12345678901234567890"
 
@@ -141,6 +142,9 @@ def build_fake_ag(turns: list[dict[str, Any]]) -> tuple[pytypes.ModuleType, dict
         ToolCall=ToolCall,
         StopReason=StopReason,
         McpStdioServer=lambda **kwargs: SimpleNamespace(kwargs=kwargs, name=kwargs["name"]),
+        CompactionConfig=lambda **kwargs: SimpleNamespace(kwargs=kwargs),
+        ModelAPIRetryConfig=lambda **kwargs: SimpleNamespace(kwargs=kwargs),
+        RetryConfig=lambda **kwargs: SimpleNamespace(kwargs=kwargs),
         AntigravityCancelledError=asyncio.CancelledError,
         AntigravityExecutionError=AntigravityExecutionError,
         AntigravityConnectionError=AntigravityConnectionError,
@@ -158,7 +162,7 @@ def fake(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Any:
         monkeypatch.setitem(sys.modules, "google.antigravity.policy", ag.policy)  # type: ignore[attr-defined]
         monkeypatch.setitem(sys.modules, "google.antigravity.hooks", ag.hooks)  # type: ignore[attr-defined]
         monkeypatch.setattr(google_pkg, "antigravity", ag, raising=False)
-        monkeypatch.setattr("reverse_api.antigravity_engineer.get_app_dir", lambda: tmp_path / "app")
+        monkeypatch.setattr("reverse_api.engines.antigravity.engineer.get_app_dir", lambda: tmp_path / "app")
         return captured
 
     return install
@@ -193,18 +197,18 @@ class TestRegistrationAndCheck:
         spec = SDKS["antigravity"]
         assert spec.default_model == DEFAULT_ANTIGRAVITY_MODEL
         assert spec.engineer_class() is AntigravityEngineer and spec.agent_class() is AntigravityAutoEngineer
-        assert SDKS["agy"].agent == "agy_engineer:AgyAutoEngineer"  # the sign-in backend drives the browser too
+        assert SDKS["agy"].agent == "agy.agent:AgyAutoEngineer"  # the sign-in backend drives the browser too
 
     def test_an_empty_model_setting_keeps_the_default(self) -> None:
         assert SDKS["antigravity"].model_for_engineer({"antigravity_model": ""}, None, None) == DEFAULT_ANTIGRAVITY_MODEL
 
     def test_check_not_installed(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        monkeypatch.setattr("reverse_api.antigravity_engineer.antigravity_installed", lambda: False)
+        monkeypatch.setattr("reverse_api.engines.antigravity.engineer.antigravity_installed", lambda: False)
         res = antigravity_check()
         assert res["status"] == "error" and INSTALL_HELP in res["message"]
 
     def test_check_with_and_without_key(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        monkeypatch.setattr("reverse_api.antigravity_engineer.antigravity_installed", lambda: True)
+        monkeypatch.setattr("reverse_api.engines.antigravity.engineer.antigravity_installed", lambda: True)
         monkeypatch.delenv("GEMINI_API_KEY", raising=False)
         monkeypatch.setenv("GOOGLE_API_KEY", "test-key")  # the SDK reads only GEMINI_API_KEY
         warn = antigravity_check()
@@ -216,7 +220,7 @@ class TestRegistrationAndCheck:
         def no_google(name: str) -> None:
             raise ModuleNotFoundError("No module named 'google'")
 
-        monkeypatch.setattr("reverse_api.antigravity_engineer.importlib.util.find_spec", no_google)
+        monkeypatch.setattr("reverse_api.engines.antigravity.engineer.importlib.util.find_spec", no_google)
         assert antigravity_check()["status"] == "error"
 
 
@@ -345,7 +349,7 @@ async def test_an_interrupted_first_turn_keeps_its_session(tmp_path: Path, fake:
 
 async def test_auto_engineer_attaches_the_browser_mcp_server(tmp_path: Path, fake: Any, monkeypatch: pytest.MonkeyPatch) -> None:
     captured = fake([{"chunks": []}])
-    monkeypatch.setattr("reverse_api.agent_mode.node_packages.node_command", lambda pkg, args: ["node", "mcp.js", *args])
+    monkeypatch.setattr("reverse_api.engines.agent.node.node_command", lambda pkg, args: ["node", "mcp.js", *args])
     eng = AntigravityAutoEngineer(
         run_id="run2", prompt="capture jobs api", output_dir=str(tmp_path / "runs"),
         agent_provider="auto", headless=True, sdk="antigravity", interactive=False,
@@ -373,7 +377,7 @@ async def test_the_real_sdk_takes_the_config(tmp_path: Path, monkeypatch: pytest
         raise RuntimeError("agent started")
 
     monkeypatch.setattr(ag, "Agent", started)  # the config is built before the harness would start
-    monkeypatch.setattr("reverse_api.antigravity_engineer.get_app_dir", lambda: tmp_path / "app")
+    monkeypatch.setattr("reverse_api.engines.antigravity.engineer.get_app_dir", lambda: tmp_path / "app")
     eng = AntigravityEngineer(run_id="r", har_path=tmp_path / "recording.har", prompt="p", output_dir=str(tmp_path), interactive=False)
     eng.ui = MagicMock()
     await eng.analyze_and_generate()
@@ -473,3 +477,15 @@ async def test_a_tool_named_by_an_enum_is_shown_by_its_value(tmp_path: Path, fak
     [hook] = captured["hooks"]
     hook(SimpleNamespace(name=Tool.RUN, result="ok", error=None))
     eng.ui.tool_result.assert_called_once_with("run_command", is_error=False, output="ok")
+
+
+async def test_config_sets_compaction_and_retry(tmp_path: Path, fake: Any) -> None:
+    captured = fake([{"chunks": [Text("done")]}])
+    eng = engineer(tmp_path)
+    assert (await eng.analyze_and_generate()) is not None
+    config = captured["configs"][0]
+    assert config["compaction_config"].kwargs["token_threshold"] == COMPACTION_TOKENS
+    api_retry = config["retry_config"].kwargs["api_retry"].kwargs
+    assert api_retry["max_retries"] == 5
+    assert api_retry["initial_sleep_duration_ms"] == 10_000
+    assert api_retry["exponential_multiplier"] == 2.0

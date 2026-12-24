@@ -151,7 +151,7 @@ class TestEngineerTemplates:
     """Test engineer system/user templates."""
 
     def test_engineer_system_loads(self):
-        from reverse_api.base_engineer import BaseEngineer
+        from reverse_api.engines.base import BaseEngineer
 
         text = load(
             "engineer/system",
@@ -232,6 +232,10 @@ class TestAutoTemplates:
         assert "Analyze the HAR file" not in text
         assert "full traffic when closing" not in text
 
+    def test_every_browser_is_told_to_leave_a_check_meant_for_a_person(self):
+        text = load("auto/system", browser_tool_label="agent-browser", language_name="Python", codegen_instructions="", output_files="")
+        assert "never click or solve one" in text
+
     def test_auto_system_summary_mentions_the_recording_only_when_it_failed(self):
         text = load("auto/system", browser_tool_label="MCP", language_name="Python", codegen_instructions="", output_files="")
         assert "any caveats about the API or the client" in text
@@ -243,6 +247,8 @@ class TestAutoTemplates:
             prompt="browse example.com",
             scripts_dir="/tmp/scripts",
             start_url_block="",
+            browser_kind=load("partials/_browser_own"),
+            no_connection=load("partials/_no_connection_own"),
         )
         assert "browse example.com" in text
         assert "navigate_page" in text
